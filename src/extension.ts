@@ -2,8 +2,13 @@ import * as vscode from "vscode";
 import * as fs from "fs";
 
 const PARTICIPANT_ID = "copilot-image-reader.image-analyst";
+const LAST_SUCCESS_MODEL_KEY = "lastSuccessfulVisionModelId";
+
+let extensionContext: vscode.ExtensionContext;
 
 export function activate(context: vscode.ExtensionContext) {
+  extensionContext = context;
+
   const participant = vscode.chat.createChatParticipant(
     PARTICIPANT_ID,
     handler,
@@ -56,37 +61,85 @@ const handler: vscode.ChatRequestHandler = async (
       return { metadata: { command: "" } };
     }
 
-    // Select all available Copilot models
+    // Use the model selected by the user in the Chat UI first,
+    // then fall back to other available models if needed.
+    const userModel = request.model;
+
+    // Also gather all available Copilot models for fallback
     const allModels = await vscode.lm.selectChatModels({
       vendor: "copilot",
     });
 
-    // Prefer vision-capable models
-    const preferredFamilies = [
-      "gpt-4o",
-      "claude-3.5-sonnet",
-      "claude-sonnet",
-      "o1",
-      "gpt-4",
-    ];
-    let model = null;
+    // Build ordered list of models to try:
+    // 1. GPT-4o (currently the most reliable vision-capable model on Copilot)
+    // 2. User's selected model (from Chat UI)
+    // 3. Other known vision-capable families
+    // 4. Any remaining models
+    //
+    // Note: Most models on Copilot's backend don't have vision enabled yet,
+    // even if they natively support it (e.g., Claude, Gemini).
+    // GPT-4o is currently the only reliably vision-enabled deployment.
 
-    for (const family of preferredFamilies) {
-      const candidates = allModels.filter((m) =>
-        m.family.toLowerCase().includes(family.toLowerCase()),
-      );
-      if (candidates.length > 0) {
-        model = candidates[0];
-        break;
+    const modelsToTry: vscode.LanguageModelChat[] = [];
+    const addModel = (m: vscode.LanguageModelChat) => {
+      if (!modelsToTry.some((existing) => existing.id === m.id)) {
+        modelsToTry.push(m);
+      }
+    };
+
+    // 0. Prioritize last successfully used model (remembered from previous calls)
+    const lastSuccessModelId = extensionContext.globalState.get<string>(
+      LAST_SUCCESS_MODEL_KEY,
+    );
+    if (lastSuccessModelId) {
+      const lastModel = allModels.find((m) => m.id === lastSuccessModelId);
+      if (lastModel) {
+        addModel(lastModel);
       }
     }
 
-    // Fallback to first available model
-    if (!model && allModels.length > 0) {
-      model = allModels[0];
+    // 1. Prioritize GPT-4o (exact match, exclude mini/nano variants)
+    const gpt4oExact = allModels.filter(
+      (m) =>
+        m.family.toLowerCase() === "gpt-4o" ||
+        (m.family.toLowerCase().startsWith("gpt-4o") &&
+          !m.family.toLowerCase().includes("mini")),
+    );
+    for (const m of gpt4oExact) {
+      addModel(m);
     }
 
-    if (!model) {
+    // 2. User's selected model
+    addModel(userModel);
+
+    // 3. Other potentially vision-capable families (as Copilot enables them)
+    const otherFamilies = [
+      "gpt-4.1",
+      "gpt-4o-mini",
+      "claude-sonnet-4",
+      "claude-3.5-sonnet",
+      "claude-sonnet",
+      "gemini",
+      "o4-mini",
+      "o3",
+      "o1",
+    ];
+
+    for (const family of otherFamilies) {
+      const candidates = allModels.filter((m) =>
+        m.family.toLowerCase().includes(family.toLowerCase()),
+      );
+      for (const c of candidates) {
+        addModel(c);
+      }
+    }
+
+    // 4. Any remaining models
+    for (const m of allModels) {
+      addModel(m);
+    }
+
+    if (modelsToTry.length === 0) {
       stream.markdown(
         "⚠️ No language models are available. Please ensure you have GitHub Copilot subscription.",
       );
@@ -124,7 +177,7 @@ const handler: vscode.ChatRequestHandler = async (
 
           // Add image to message
           messageParts.push(
-            vscode.LanguageModelDataPart.image(imageData, imageObj.mimeType)
+            vscode.LanguageModelDataPart.image(imageData, imageObj.mimeType),
           );
 
           // Show reference in chat
@@ -175,45 +228,57 @@ const handler: vscode.ChatRequestHandler = async (
     const messages = [vscode.LanguageModelChatMessage.User(messageParts)];
     stream.progress("Analyzing image...");
 
-    try {
-      const chatResponse = await model.sendRequest(
-        messages,
-        {
-          justification:
-            "Analyzing images attached by the user to provide code generation and explanation",
-        },
-        token,
-      );
+    // Try each model silently until one succeeds
+    let lastError: unknown = null;
+    let succeededModel: vscode.LanguageModelChat | null = null;
 
-      for await (const fragment of chatResponse.text) {
-        stream.markdown(fragment);
-      }
-    } catch (sendError) {
-      // Try alternative model if the first one fails (e.g., doesn't support images)
-      if (allModels.length > 1) {
-        const alternativeModel = allModels.find((m) => m.id !== model.id);
-        if (alternativeModel) {
-          stream.markdown(`*Switching to alternative model...*\n\n`);
+    for (let i = 0; i < modelsToTry.length; i++) {
+      const currentModel = modelsToTry[i];
+      try {
+        const chatResponse = await currentModel.sendRequest(
+          messages,
+          {
+            justification:
+              "Analyzing images attached by the user to provide code generation and explanation",
+          },
+          token,
+        );
 
-          const chatResponse = await alternativeModel.sendRequest(
-            messages,
-            {
-              justification:
-                "Analyzing images attached by the user to provide code generation and explanation",
-            },
-            token,
-          );
-
-          for await (const fragment of chatResponse.text) {
-            stream.markdown(fragment);
-          }
-          return { metadata: { command: "" } };
+        // If we had to fall back to a different model, show a brief note
+        if (i > 0) {
+          stream.markdown(`*Used model: ${currentModel.name}*\n\n`);
         }
+
+        for await (const fragment of chatResponse.text) {
+          stream.markdown(fragment);
+        }
+
+        succeededModel = currentModel;
+
+        // Remember successful model for next time
+        extensionContext.globalState.update(
+          LAST_SUCCESS_MODEL_KEY,
+          currentModel.id,
+        );
+
+        return { metadata: { command: "" } };
+      } catch (err) {
+        lastError = err;
+        // If cancellation was requested, stop immediately
+        if (token.isCancellationRequested) {
+          throw err;
+        }
+        // Log silently and try the next model
+        console.warn(
+          `[copilot-image-reader] Model "${currentModel.name}" (${currentModel.family}) failed:`,
+          err,
+        );
+        continue;
       }
-      throw sendError;
     }
 
-    return { metadata: { command: "" } };
+    // All models failed
+    throw lastError ?? new Error("No model could process the image request.");
   } catch (error) {
     if (error instanceof vscode.LanguageModelError) {
       stream.markdown(
@@ -227,6 +292,22 @@ const handler: vscode.ChatRequestHandler = async (
         `\n\n⚠️ Error: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
+
+    // Show available models for debugging
+    try {
+      const debugModels = await vscode.lm.selectChatModels({
+        vendor: "copilot",
+      });
+      const modelList = debugModels
+        .map((m) => `- ${m.name} (family: ${m.family}, id: ${m.id})`)
+        .join("\n");
+      stream.markdown(
+        `\n\n<details><summary>Available models (${debugModels.length})</summary>\n\n${modelList}\n\n</details>`,
+      );
+    } catch {
+      // ignore
+    }
+
     return { metadata: { command: "" } };
   }
 };

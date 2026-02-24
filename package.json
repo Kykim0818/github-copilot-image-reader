@@ -2,7 +2,7 @@
   "name": "copilot-image-reader",
   "displayName": "Copilot Image Reader",
   "description": "Read and analyze images using GitHub Copilot's Language Model API",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "publisher": "kykim8180",
   "author": {
     "name": "Kykim8180"
